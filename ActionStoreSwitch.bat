@@ -1,9 +1,9 @@
 @echo off
-title Action Man
+title ActionSTORE Switch
 cd /d "%~dp0"
 
 rem ---------------------------------------------------------------------------
-rem Action Man - the LAN store EglantinePS5 pulls games from.
+rem ActionSTORE Switch - the LAN store EglantinePS5 pulls games from.
 rem
 rem   storefront   http://localhost:%PORT%
 rem   console      the same address, typed into Eglantine's RomM source, with
@@ -30,13 +30,13 @@ if errorlevel 1 (
 
 call :port_listening
 if not errorlevel 1 (
-  echo   Action Man is already running - opening http://localhost:%PORT%
+  echo   ActionSTORE Switch is already running - opening http://localhost:%PORT%
   start "" "http://localhost:%PORT%"
   exit /b 0
 )
 
 echo.
-echo   Action Man - http://localhost:%PORT%
+echo   ActionSTORE Switch - http://localhost:%PORT%
 echo   (closing this window turns it off)
 echo.
 
@@ -45,7 +45,7 @@ start "" /b powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -C
 node server.mjs
 set "RC=%ERRORLEVEL%"
 echo.
-echo   Action Man stopped (code %RC%). The reason, if there is one, is above.
+echo   ActionSTORE Switch stopped (code %RC%). The reason, if there is one, is above.
 pause
 exit /b %RC%
 

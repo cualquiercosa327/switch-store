@@ -2,7 +2,14 @@
 # Build switchd.elf (the console-side service payload) and place it in the
 # native title package so the SDL app can start it through elfldr (port 9021).
 set -e
-export PS5_PAYLOAD_SDK="${PS5_PAYLOAD_SDK:-/opt/ps5-payload-sdk}"
+# Firmware 14.00-14.42 needs the SDK build with the 14.x kernel offsets. The
+# plain /opt/ps5-payload-sdk produces payloads that die before main() on 14.x
+# (that is what broke every ActionSTORE PS3 update from v0.3.9 on for 14.x
+# users; the same payload runtime is used here).
+if [ -z "$PS5_PAYLOAD_SDK" ]; then
+    if [ -d /opt/ps5-payload-sdk-14 ]; then PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk-14; else PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk; fi
+fi
+export PS5_PAYLOAD_SDK
 SDK="$PS5_PAYLOAD_SDK"
 HB="$SDK/target/user/homebrew"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -1,4 +1,4 @@
-// Action Man: a LAN store for games that hands them to EglantinePS5.
+// ActionSTORE Switch: a LAN store for games that hands them to EglantinePS5.
 //
 // Two faces on one port:
 //   /            the storefront (browser, phone, anything on the LAN)
@@ -146,7 +146,7 @@ const server = createServer(async (req, res) => {
 
     send404(res);
   } catch (err) {
-    console.error("[action-man]", err);
+    console.error("[actionstore-switch]", err);
     if (!res.headersSent) send(res, 500, { error: err.message || "server error" });
     else res.end();
   }
@@ -403,14 +403,14 @@ async function storeApi(req, res, url) {
 }
 
 server.on("error", (err) => {
-  console.error("[action-man] cannot listen:", err.message);
+  console.error("[actionstore-switch] cannot listen:", err.message);
   process.exit(1);
 });
 
 server.listen(settings.port, settings.host, () => {
   const lan = lanAddresses(settings);
   console.log("");
-  console.log("  action-man is up");
+  console.log("  actionstore-switch is up");
   console.log(`  storefront   http://localhost:${settings.port}`);
   for (const address of lan) console.log(`  on the LAN   ${address}`);
   console.log("");

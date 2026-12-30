@@ -20,7 +20,7 @@
 //   node scripts/verify-catalog.mjs --limit=50 # quick sample run
 //
 // A cache of fetched post pages and link liveness lives under the OS temp dir
-// (ACTIONMAN_VERIFY_CACHE overrides it) so an interrupted run resumes cleanly.
+// (ACTIONSTORESWITCH_VERIFY_CACHE overrides it) so an interrupted run resumes cleanly.
 
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
@@ -30,7 +30,7 @@ import { stripTitle, decodeEntities, sleep, UA, writeJson } from "../lib/util.mj
 
 const ROOT = join(import.meta.dirname, "..");
 const CATALOG = join(ROOT, "data", "catalog.json");
-const CACHE = process.env.ACTIONMAN_VERIFY_CACHE || join(os.tmpdir(), "actionman-verify");
+const CACHE = process.env.ACTIONSTORESWITCH_VERIFY_CACHE || join(os.tmpdir(), "actionstore-switch-verify");
 const POST_CACHE = join(CACHE, "posts.json");
 const LIVE_CACHE = join(CACHE, "live.json");
 const REPORT = join(CACHE, "report.json");
@@ -246,7 +246,7 @@ async function rawFetch(url, init = {}, timeout = 25000) {
 let fkChain = Promise.resolve();
 let fkPausedUntil = 0;
 let fkPauseMs = 10000;
-const FK_PACE_MS = Number(process.env.ACTIONMAN_FK_PACE_MS || 600);
+const FK_PACE_MS = Number(process.env.ACTIONSTORESWITCH_FK_PACE_MS || 600);
 function filekeeperSerial(fn) {
   const run = fkChain.then(async () => {
     const wait = fkPausedUntil - Date.now();

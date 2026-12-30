@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the native Action Man PS5 app (PPSA99422).
+# Build the native ActionSTORE Switch PS5 app (PPSA99422).
 #
 # Run inside WSL where the PS5 payload SDK lives (from the repo root):
 #   bash native/build.sh
@@ -17,7 +17,11 @@
 # toolchain EglantinePS5 is built with. sce_module/libc.prx is the clean-room
 # runtime from that boilerplate.
 set -e
-export PS5_PAYLOAD_SDK="${PS5_PAYLOAD_SDK:-/opt/ps5-payload-sdk}"
+# Use the firmware 14.00-14.42 capable SDK build (see build-service.sh).
+if [ -z "$PS5_PAYLOAD_SDK" ]; then
+    if [ -d /opt/ps5-payload-sdk-14 ]; then PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk-14; else PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk; fi
+fi
+export PS5_PAYLOAD_SDK
 SDK="$PS5_PAYLOAD_SDK"
 HB="$SDK/target/user/homebrew"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

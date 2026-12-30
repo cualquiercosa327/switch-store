@@ -29,6 +29,9 @@ Get-ChildItem -LiteralPath $root -Recurse -File | ForEach-Object {
     $rel = $_.FullName.Substring($root.Length).Replace("\", "/")
     $remote = $RemoteRoot + $rel
     Ensure-Dir ([System.IO.Path]::GetDirectoryName($remote).Replace("\", "/"))
+    # files replaced by the self-updater are owned by root and not writable by
+    # the FTP user: delete first, then upload the fresh copy (PS3 store parity)
+    try { $del = New-FtpReq $remote ([System.Net.WebRequestMethods+Ftp]::DeleteFile); $del.GetResponse().Close() } catch { }
     $req = New-FtpReq $remote ([System.Net.WebRequestMethods+Ftp]::UploadFile)
     $req.ContentLength = $_.Length
     $fs = [System.IO.File]::OpenRead($_.FullName)

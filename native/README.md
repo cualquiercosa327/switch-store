@@ -1,4 +1,4 @@
-# Action Man — native PS5 app (PPSA99422)
+# ActionSTORE Switch — native PS5 app (PPSA99422)
 
 The storefront as a **native title on the PS5** that works entirely on the
 console. It is distributed as a single folder (`PPSA99422`) that you copy into
@@ -8,7 +8,7 @@ FileKeeper download link on the console, downloads the archive directly to the
 console and unpacks it into EglantinePS5's folders.
 
 ```
- PS5: Action Man (PPSA99422, SDL UI)        PS5: switchd.elf (service payload)
+ PS5: ActionSTORE Switch (PPSA99422, SDL UI)        PS5: switchd.elf (service payload)
  ─────────────────────────────────────       ───────────────────────────────────
  categories, cover grid, detail  ──loopback──►  catalogue crawl (romslab WP API)
  download progress / library       (34279)      cover cache, post link parser
@@ -353,7 +353,7 @@ console and unpacks it into EglantinePS5's folders.
     18 s), so a slow source shows an error/Retry inside the app's 25 s client
     timeout instead of sitting on Loading.
   - **Legacy `PPSA99420` cleanup.** If `/data/homebrew/PPSA99420` is an old
-    Action Man package (param.json contentId contains `SWITCHSTORE`; PS5MC/
+    ActionSTORE Switch package (param.json contentId contains `SWITCHSTORE`; PS5MC/
     Kodi is never touched), switchd moves it to
     `/data/switchstore/legacy-PPSA99420` so the stale 2.4.0 tile disappears.
     Users still launching v2.4.0 should delete that old folder and launch the
@@ -855,7 +855,7 @@ commit `sce_sys/param.json` with the release, then tag it.
 
 ```powershell
 # from Windows: upload package/PPSA99422 (eboot.bin, switchd.elf, sce_module/libc.prx, sce_sys/*)
-# FTP 2121 — close Action Man first; eboot.bin cannot be overwritten while running
+# FTP 2121 — close ActionSTORE Switch first; eboot.bin cannot be overwritten while running
 powershell -File native\tools\deploy.ps1 -Host_ <console-ip>
 ```
 

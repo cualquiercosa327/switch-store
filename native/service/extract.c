@@ -216,7 +216,9 @@ static int looks_like_dump(const char* pathname) {
     if (!pathname) return 0;
     return contains_ci(pathname, "romfs/") || contains_ci(pathname, "romfs\\") ||
            contains_ci(pathname, "exefs/") || contains_ci(pathname, "exefs\\") ||
-           ends_ci(pathname, ".nro") || ends_ci(pathname, ".npdm");
+           contains_ci(pathname, "/romfs") || contains_ci(pathname, "/exefs") ||
+           ends_ci(pathname, ".nro") || ends_ci(pathname, ".npdm") ||
+           ends_ci(pathname, ".nso") || ends_ci(pathname, ".nca");
 }
 
 static int run_extract(struct archive* a, extract_req_t* req, int* extracted, int* canceled, int* dump_like) {
@@ -294,7 +296,10 @@ static int run_extract(struct archive* a, extract_req_t* req, int* extracted, in
                     if (errno == EINTR) continue;
                     close(fd);
                     unlink(part);
-                    snprintf(req->err, sizeof req->err, "disk write failed (%d)", errno);
+                    if (errno == ENOSPC || errno == EDQUOT)
+                        snprintf(req->err, sizeof req->err, "not enough free space on the console - unpack stopped");
+                    else
+                        snprintf(req->err, sizeof req->err, "disk write failed (%d)", errno);
                     free(buf);
                     return -1;
                 }
@@ -336,7 +341,7 @@ static int run_extract(struct archive* a, extract_req_t* req, int* extracted, in
     return -1;
 }
 
-/* Self-update package (SwitchStore-PPSA99422-vX.zip): extract every regular
+/* Self-update package (ActionStoreSwitch-PPSA99422-vX.zip): extract every regular
    file under PPSA99422/ into stage_dir, preserving the folder layout
    (sce_module/, sce_sys/). Paths are validated: no absolute paths, no
    backslashes, no '..' components. The zip stays untouched. */
@@ -473,7 +478,7 @@ int extract_archive(extract_req_t* req) {
             slog("extract: done with password '%s' (%d files)", PASSWORDS[i][0] ? PASSWORDS[i] : "(none)", extracted);
             if (extracted == 0) {
                 snprintf(req->err, sizeof req->err, "%s",
-                         dump_like ? "archive is an emulator ROM dump (romfs/exefs), not an installable .nsp/.xci/.nsz/.nup"
+                         dump_like ? "archive is a game dump (romfs/exefs files), not an installable .nsp/.xci/.nsz/.nup"
                                    : "archive did not contain .nsp/.xci/.nsz/.nup files");
                 return -1;
             }

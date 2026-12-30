@@ -1,4 +1,4 @@
-// Action Man console service (switchd) - runs as a PS5 payload started by
+// ActionSTORE Switch console service (switchd) - runs as a PS5 payload started by
 // the console's elfldr (port 9021) or any payload loader. Everything is
 // fetched on the console: romslab catalogue + covers + post links, console-side
 // FileKeeper/Pixeldrain link resolution, direct HTTPS downloads and archive
@@ -37,7 +37,27 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.19"
+#if defined(__PROSPERO__)
+#include <ps5/kernel.h>
+#endif
+
+#define SVC_VERSION "2.9.20"
+
+/* Console firmware reported by the payload runtime (0 on host builds and in
+   the in-process copy inside the title, which does not link libkernel). */
+static unsigned int fw_version(void) {
+#if defined(__PROSPERO__) && !defined(SWITCHD_INPROC)
+    return kernel_get_fw_version();
+#else
+    return 0;
+#endif
+}
+
+/* 0x14100000 -> "14.10" (the hex nibbles are the version digits), 0 -> "unknown" */
+static void fw_version_str(unsigned int fw, char* out, size_t cap) {
+    if (!fw) { snprintf(out, cap, "unknown"); return; }
+    snprintf(out, cap, "%x.%02x", (fw >> 24) & 0xffu, (fw >> 16) & 0xffu);
+}
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -2966,7 +2986,7 @@ static int detail_json_ok(const char* s) {
    fetch fails now cools down (10 min -> 30 min -> 2 h -> 6 h) before the
    background verifier tries it again. A user-initiated page open is never
    blocked by this cache; it only stops the background hammering. */
-#define DETAIL_FAIL_MAX 512
+#define DETAIL_FAIL_MAX 2048
 typedef struct {
     int gid;
     int fails;
@@ -2991,6 +3011,7 @@ static long long detail_fail_until(int gid) {
 
 static void detail_fail_note(int gid) {
     if (gid <= 0) return;
+    long long now = now_ms();
     pthread_mutex_lock(&g_detail_fail_lock);
     int slot = -1;
     for (int i = 0; i < g_detail_fail_n; i++)
@@ -2999,17 +3020,25 @@ static void detail_fail_note(int gid) {
         if (g_detail_fail_n < DETAIL_FAIL_MAX) {
             slot = g_detail_fail_n++;
         } else {
-            slot = 0;
-            for (int i = 1; i < g_detail_fail_n; i++)
-                if (g_detail_fail[i].until_ms < g_detail_fail[slot].until_ms) slot = i;
+            /* Evict only an entry whose cooldown already expired. Evicting the
+               smallest until_ms (the old policy) threw away freshly cooled
+               games first: with the table full, the same few broken posts
+               broke out of their cooldown and hammered romslab in a tight loop
+               (v2.9.19 reports: post 100312 fetched 1,147 times in one day). */
+            for (int i = 0; i < g_detail_fail_n; i++)
+                if (g_detail_fail[i].until_ms <= now) { slot = i; break; }
+            if (slot < 0) { pthread_mutex_unlock(&g_detail_fail_lock); return; }
         }
         g_detail_fail[slot].gid = gid;
         g_detail_fail[slot].fails = 0;
         g_detail_fail[slot].until_ms = 0;
     }
+    /* Already cooling down: an on-demand page open of a game that just failed
+       must not escalate its cooldown (10m -> 30m -> 2h -> 6h) on every tap. */
+    if (g_detail_fail[slot].until_ms > now) { pthread_mutex_unlock(&g_detail_fail_lock); return; }
     if (g_detail_fail[slot].fails < 4) g_detail_fail[slot].fails++;
     int f = g_detail_fail[slot].fails;
-    g_detail_fail[slot].until_ms = now_ms() + g_detail_fail_delay[f - 1];
+    g_detail_fail[slot].until_ms = now + g_detail_fail_delay[f - 1];
     pthread_mutex_unlock(&g_detail_fail_lock);
 }
 
@@ -3997,6 +4026,8 @@ static int resolve_filekeeper(const char* share_url, volatile int* cancel, char*
     if (!page_ok) {
         if (page_status >= 500 || page_status == 429 || page_status == 408)
             snprintf(err, errcap, "FileKeeper is having server trouble (HTTP %ld) - try again in a minute", page_status);
+        else if (page_status == 404 || page_status == 410)
+            snprintf(err, errcap, "the FileKeeper link is dead (HTTP %ld) - try another mirror", page_status);
         else
             snprintf(err, errcap, "filekeeper page unexpected (HTTP %ld)", page_status);
         goto done;
@@ -4904,11 +4935,26 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
             }
         }
         if (!bad_content) {
-            /* transient error: retry with resume */
-            slog("job %d: download attempt %d failed rc=%d (%s) status=%ld err=%s url=%.120s", j->id, attempt + 1,
-                 (int)rc, curl_easy_strerror(rc), status, curl_err[0] ? curl_err : "-", try_url);
-            snprintf(err, errcap, "download failed: %s (HTTP %ld)%s%s", curl_easy_strerror(rc), status,
-                     curl_err[0] ? " - " : "", curl_err[0] ? curl_err : "");
+            /* transient error: retry with resume. A completed transfer whose
+               HTTP status is not 200/206/416 (503, 500, 403...) is a server
+               answer, not a curl error - report the status instead of the
+               useless "No error (HTTP 503)" line v2.9.19 reports carried. */
+            if (rc == CURLE_OK) {
+                if (status == 401 || status == 403)
+                    snprintf(err, errcap, "the download server refused the link (HTTP %ld) - try again or pick another mirror",
+                             status);
+                else if (status == 404 || status == 410)
+                    snprintf(err, errcap, "the download link is dead (HTTP %ld) - try another mirror", status);
+                else
+                    snprintf(err, errcap, "the download server answered HTTP %ld instead of the file", status);
+                slog("job %d: download attempt %d failed: server answered HTTP %ld url=%.120s", j->id, attempt + 1,
+                     status, try_url);
+            } else {
+                slog("job %d: download attempt %d failed rc=%d (%s) status=%ld err=%s url=%.120s", j->id, attempt + 1,
+                     (int)rc, curl_easy_strerror(rc), status, curl_err[0] ? curl_err : "-", try_url);
+                snprintf(err, errcap, "download failed: %s (HTTP %ld)%s%s", curl_easy_strerror(rc), status,
+                         curl_err[0] ? " - " : "", curl_err[0] ? curl_err : "");
+            }
         }
         int plain_http = !use_http && !strncasecmp(url, "https://", 8) &&
             (contains_ci(curl_err, "wrong version number") || contains_ci(curl_err, "wrong version") ||
@@ -5417,7 +5463,7 @@ static void* job_thread_main(void* arg) {
             free(before_upds);
             if (j->cancel) job_fail(j, "cancelled");
             else {
-                if (!job_is_update && (strstr(ex.err, "emulator ROM dump") || strstr(ex.err, "did not contain")))
+                if (!job_is_update && (strstr(ex.err, "game dump") || strstr(ex.err, "did not contain")))
                     catalog_exclude_dead(j->wp_id, ex.err);
                 job_fail(j, ex.err[0] ? ex.err : "extraction failed");
             }
@@ -5557,7 +5603,7 @@ static cJSON* job_json_locked(job_t* j) {
    The service checks the GitHub releases feed for DoctorXGR/switch-store and
    reports a newer release (with its release notes) to the app through
    /api/status. Nothing is downloaded until the user confirms in the app:
-   POST /api/update/install downloads the SwitchStore-PPSA99422-vX.zip asset
+   POST /api/update/install downloads the ActionStoreSwitch-PPSA99422-vX.zip asset
    and unpacks it into /data/switchstore/update/stage/PPSA99422. The app
    notices state=ready in /api/status, streams updater.elf to elfldr, and the
    updater swaps the package in and relaunches the title. */
@@ -5925,7 +5971,7 @@ static int update_download(const char* url, const char* path, long* out_status, 
 #define UPDATE_ATOM_URL "https://github.com/DoctorXGR/switch-store/releases.atom"
 #define UPDATE_EXPANDED_URL "https://github.com/DoctorXGR/switch-store/releases/expanded_assets/%s"
 #define UPDATE_RELEASE_BASE "https://github.com/DoctorXGR/switch-store/releases/download"
-#define UPDATE_ASSET_PREFIX "SwitchStore-PPSA99422-"
+#define UPDATE_ASSET_PREFIX "ActionStoreSwitch-PPSA99422-"
 
 /* A usable response: HTTP 200, or a successful non-HTTP fetch (file:// test
    feed in update.conf, where the status code stays 0 while the body arrives). */
@@ -5980,7 +6026,7 @@ static void update_html_to_text(const char* html, char* out, size_t cap) {
     out[o] = 0;
 }
 
-/* First entry of releases.atom: <entry>β€¦/releases/tag/vX.Y.Zβ€¦<content>notes */
+/* First entry of releases.atom: <entry>???????/releases/tag/vX.Y.Z???????<content>notes */
 static int update_parse_atom(const char* body, char* tag, size_t tagcap, char* notes, size_t notescap) {
     tag[0] = 0;
     if (notes && notescap) notes[0] = 0;
@@ -6196,7 +6242,7 @@ static int update_check_run(void) {
         size_t blen = 0;
         long status = 0;
         char eff[512] = "", err[200] = "";
-        int rc = update_http_get(api, "Accept: application/vnd.github+json", "ActionMan-Updater/1.0",
+        int rc = update_http_get(api, "Accept: application/vnd.github+json", "ActionStoreSwitch-Updater/1.0",
                                  &body, &blen, &status, 2 * 1024 * 1024, eff, sizeof eff, err, sizeof err);
         if (rc != 0 || !update_resp_ok(status, body, blen)) {
             if (rc != 0) snprintf(why, sizeof why, "API: %s", err[0] ? err : "transport error");
@@ -6736,7 +6782,7 @@ static int diag_upload_file(const char* local, const char* filename, const char*
     curl_easy_setopt(c, CURLOPT_READFUNCTION, diag_read_cb);
     curl_easy_setopt(c, CURLOPT_READDATA, f);
     curl_easy_setopt(c, CURLOPT_INFILESIZE_LARGE, (curl_off_t)sz);
-    curl_easy_setopt(c, CURLOPT_USERAGENT, "ActionMan-Diag/" SVC_VERSION);
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "ActionStoreSwitch-Diag/" SVC_VERSION);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 60L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
@@ -6858,11 +6904,14 @@ static void diag_upload_now(const char* reason_in) {
     pthread_mutex_unlock(&g_upd_lock);
 
     const char* install_id = install_id_get();
+    char fwstr[32];
+    unsigned int fw = fw_version();
+    fw_version_str(fw, fwstr, sizeof fwstr);
     char msg[2000];
     snprintf(msg, sizeof msg,
-             "id=%s | v%s reason=%s | games visible=%d total=%d excluded=%d pending=%d | crawling=%d page=%d/%d err=%s | update=%s %s | "
+             "id=%s | ActionSTORE Switch v%s reason=%s fw=%s | games visible=%d total=%d excluded=%d pending=%d | crawling=%d page=%d/%d err=%s | update=%s %s | "
              "full logs are in the attached report",
-             install_id, SVC_VERSION, reason, visible, total, excluded, pending, g_crawling ? 1 : 0, g_crawl_page, g_crawl_pages,
+             install_id, SVC_VERSION, reason, fwstr, visible, total, excluded, pending, g_crawling ? 1 : 0, g_crawl_page, g_crawl_pages,
              g_crawl_err[0] ? g_crawl_err : "-", upd_state[0] ? upd_state : "-", upd_version);
 
     mkdir_p(DATA_ROOT);
@@ -6876,8 +6925,9 @@ static void diag_upload_now(const char* reason_in) {
     struct tm* tmv = localtime(&t);
     char ts[32] = "";
     if (tmv) strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", tmv);
-    fprintf(out, "Action Man diagnostic report\nversion=%s install-id=%s reason=%s time=%s\n",
+    fprintf(out, "ActionSTORE Switch diagnostic report\nversion=%s install-id=%s reason=%s time=%s\n",
             SVC_VERSION, install_id, reason, ts);
+    fprintf(out, "firmware: %s (0x%08x)\n", fwstr, fw);
     fprintf(out, "games: visible=%d total=%d excluded=%d pending=%d\n", visible, total, excluded, pending);
     fprintf(out, "crawl: running=%d page=%d/%d err=%s\nupdate: %s %s\n",
             g_crawling ? 1 : 0, g_crawl_page, g_crawl_pages, g_crawl_err, upd_state, upd_version);
@@ -6891,7 +6941,7 @@ static void diag_upload_now(const char* reason_in) {
 
     char fname[120];
     snprintf(fname, sizeof fname, "switchstore-%s-%ld.log", SVC_VERSION, (long)t);
-    int rc = diag_upload_file(DIAG_REPORT_FILE, fname, "Action Man diagnostics", msg);
+    int rc = diag_upload_file(DIAG_REPORT_FILE, fname, "ActionSTORE Switch diagnostics", msg);
     pthread_mutex_lock(&g_diag_lock);
     if (rc != 0) snprintf(g_diag_last_info, sizeof g_diag_last_info, "failed (%s)", reason);
     pthread_mutex_unlock(&g_diag_lock);
@@ -7129,6 +7179,11 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         cJSON* o = cJSON_CreateObject();
         cJSON_AddStringToObject(o, "service", "switchd");
         cJSON_AddStringToObject(o, "version", SVC_VERSION);
+        {
+            char fwstr[32];
+            fw_version_str(fw_version(), fwstr, sizeof fwstr);
+            cJSON_AddStringToObject(o, "firmware", fwstr);
+        }
         pthread_mutex_lock(&g_cat_lock);
         /* The catalogue is NOT gated on verification: a crawled game is visible
            immediately (check 0/3 pending, 1 verified) and only games proved
@@ -7682,7 +7737,12 @@ int switchd_main(void) {
     }
     if (listen(srv, 32) != 0) { slog("listen failed: %d", errno); close(srv); return 1; }
 
-    slog("switchd %s starting", SVC_VERSION);
+    {
+        char fwstr[32];
+        unsigned int fw = fw_version();
+        fw_version_str(fw, fwstr, sizeof fwstr);
+        slog("switchd %s starting (firmware %s, 0x%08x)", SVC_VERSION, fwstr, fw);
+    }
     install_id_get();
     sweep_download_dir();
     sweep_archive_files(EGL_ROMS);

@@ -1,4 +1,4 @@
-// Action Man - native PS5 app (PPSA99422)
+// ActionSTORE Switch - native PS5 app (PPSA99422)
 //
 // A console-only storefront for Switch games: the bundled service payload
 // (switchd.elf, started through the console's ELF loader) fetches the romslab
@@ -36,7 +36,7 @@
 #include "audio.h"
 #include "brand_am.h"
 
-#define APP_VERSION "2.9.19"
+#define APP_VERSION "2.9.20"
 #define SERVICE_BASE "http://127.0.0.1:34279"
 /* The title's own package is mounted read-only at /app0 on every loader
    (ShadowMountPlus, fake apps), so the bundled payloads live there. /data is
@@ -97,7 +97,7 @@
 #define C_FIELD_OPEN 0x24FFFFFFu
 #define C_WHITE   0xFFF4F4F4u
 #define C_DARK    0xFF080808u
-#define C_RED     0xFFFF7A1Au   /* Action Man fire-orange accent (was Switch red) */
+#define C_RED     0xFFFF7A1Au   /* ActionSTORE Switch fire-orange accent (was Switch red) */
 #define C_RED2    0xFFFFB057u
 #define C_GREEN   0xFF46D6B0u
 #define C_AMBER   0xFFF5C451u
@@ -246,6 +246,8 @@ typedef struct {
     char svc_err[240];
     unsigned int last_status_try, last_svc_try;
     unsigned int svc_sent_ms; /* when the payload was handed to the ELF loader */
+    unsigned int svc_first_sent_ms; /* first send since the last time it was online */
+    int svc_attempts;               /* payload sends since the last time it was online */
     int inproc_tried;
     int inproc_started;
     int force_inproc; /* /data/switchstore.conf: inproc=1 (diagnostics) */
@@ -351,6 +353,7 @@ typedef struct {
     unsigned int upd_apply_last;
     unsigned int upd_apply_at; /* ticks when the updater payload was sent */
     int upd_apply_sent;
+    int upd_apply_retries; /* updater re-sends while the app is still alive */
     unsigned int upd_install_at; /* ticks of the last install POST (rate limit) */
 
     /* self-update prompt: release notes + explicit user confirmation */
@@ -402,7 +405,7 @@ static job_t* g_jobpoll_job = NULL;
 static job_t* g_diag_job = NULL;
 static int g_diag_ready_sent = 0;
 static int g_diag_error_sent = 0;
-static void* g_brand_tex = NULL;   /* embedded Action Man brand mark */
+static void* g_brand_tex = NULL;   /* embedded ActionSTORE Switch brand mark */
 static int g_brand_w = 0, g_brand_h = 0;
 static char g_last_crawl_err_logged[200] = ""; /* avoid logging the same crawl error every poll */
 static volatile int g_running = 1;
@@ -1634,6 +1637,16 @@ static void request_update_install(void) {
     if (!start_job(j)) app.upd_install_pending = 0;
 }
 
+/* Backoff between payload sends to the ELF loader when the service does not
+   come up: 5 s, 8 s, then every 15 s (the old fixed 6 s loop spammed the log
+   for 15 minutes on firmware where the payload dies before main()). */
+static unsigned int svc_retry_delay(int attempts) {
+    if (attempts <= 0) return 0u;
+    if (attempts == 1) return 5000u;
+    if (attempts == 2) return 8000u;
+    return 15000u;
+}
+
 static void request_start_service(void) {
     if (g_job) return;
     job_t* j = calloc(1, sizeof(job_t));
@@ -1876,6 +1889,8 @@ static void consume_job(job_t* j) {
             app.conn_err[0] = 0;
             app.svc_err[0] = 0;
             app.svc_sent_ms = 0;
+            app.svc_first_sent_ms = 0;
+            app.svc_attempts = 0;
             int prev_catalog_count = app.catalog_count;
             app.catalog_count = j->s_catalog;
             app.crawling = j->s_crawling;
@@ -1922,12 +1937,25 @@ static void consume_job(job_t* j) {
                old download bugs). Restart it once when versions differ β€” before
                anything else starts a request and takes the single job slot. */
             if (j->s_version[0]) snprintf(app.svc_version, sizeof app.svc_version, "%s", j->s_version);
-            if (app.svc_version[0] && strcmp(app.svc_version, APP_VERSION) != 0 &&
-                !app.svc_restart_tried && !app.inproc_started && app.busy_jobs == 0 &&
-                !app.svc_restart_pending && !job_active_now()) {
-                app.svc_restart_tried = 1;
-                logmsg("service version %s != app %s - restarting the console service", app.svc_version, APP_VERSION);
-                if (!request_stop_service()) app.svc_restart_tried = 0;
+            /* An app update can leave the previous service running (it is an
+               elfldr payload, not part of the title): restart it once when it
+               is OLDER than this app and nothing is downloading. If the service
+               is newer, this is an old app instance left alive by the update -
+               leave the newer service alone (ActionSTORE PS3 v0.3.15 parity:
+               the old app used to tear the new service down). */
+            if (app.svc_version[0] && strcmp(app.svc_version, APP_VERSION) != 0 && !app.svc_restart_tried) {
+                if (upd_ver_cmp(app.svc_version, APP_VERSION) < 0) {
+                    if (!app.inproc_started && app.busy_jobs == 0 && !app.svc_restart_pending &&
+                        !job_active_now() && !app.upd_apply_sent) {
+                        app.svc_restart_tried = 1;
+                        logmsg("service version %s != app %s - restarting the console service", app.svc_version, APP_VERSION);
+                        if (!request_stop_service()) app.svc_restart_tried = 0;
+                    }
+                } else {
+                    app.svc_restart_tried = 1;
+                    logmsg("service version %s is newer than app %s - leaving the service running (old app instance)",
+                           app.svc_version, APP_VERSION);
+                }
             }
             if (!app.cats_loaded) request_categories();
         } else {
@@ -1944,8 +1972,12 @@ static void consume_job(job_t* j) {
         if (j->ok) {
             snprintf(app.svc_msg, sizeof app.svc_msg, "Service sent to the console's ELF loader");
             app.svc_sent_ms = SDL_GetTicks();
+            if (!app.svc_first_sent_ms) app.svc_first_sent_ms = app.svc_sent_ms;
+            app.svc_attempts++;
             app.svc_err[0] = 0;
-            logmsg("service started from %s", j->s1);
+            /* Only the first two sends are logged: the 6 s resend loop used to
+               write "service started from ..." a hundred times per report. */
+            if (app.svc_attempts <= 2) logmsg("service started from %s", j->s1);
         } else {
             snprintf(app.svc_err, sizeof app.svc_err, "%s", j->err);
             snprintf(app.conn_err, sizeof app.conn_err, "%s", j->err);
@@ -2342,7 +2374,7 @@ static void draw_soft_orb(float cx, float cy, float r, uint32_t rgb, int alpha) 
 
 static void draw_background(void) {
     ui_gradient_v(0, 0, 1920, 1080, C_BG1, C_BG0);
-    /* faint top sheen + whisper of the warm Action Man accent in the corner */
+    /* faint top sheen + whisper of the warm ActionSTORE Switch accent in the corner */
     ui_gradient_v(0, 0, 1920, 240, 0x0DFFFFFF, 0x00FFFFFF);
     ui_gradient_h(1360, 0, 560, 260, 0x00FF7A1A, 0x0FFF7A1A);
     /* slow drifting ambient orbs */
@@ -2646,8 +2678,8 @@ static void draw_topbar(void) {
     ui_gradient_h(0, 0, 560, 2, 0xD9FF7A1Au, 0x00FF7A1Au);
     /* brand */
     draw_brand_mark(100, 30, 40);
-    ui_text(F_MED, 154, 31, "Action Man", C_TEXT);
-    int bw = ui_text_w(F_MED, "Action Man");
+    ui_text(F_MED, 154, 31, "ActionSTORE Switch", C_TEXT);
+    int bw = ui_text_w(F_MED, "ActionSTORE Switch");
     int bx = 154 + bw + 14;
     char badge[32];
     snprintf(badge, sizeof badge, "PS5  Β·  v%s", APP_VERSION);
@@ -3776,10 +3808,10 @@ static void draw_update_prompt(void) {
     char sub[260];
     unsigned int apply_age = (app.upd_apply_sent && app.upd_apply_at)
                                  ? (unsigned int)(SDL_GetTicks() - app.upd_apply_at) : 0;
-    if (app.upd_apply_sent && apply_age > 15000u)
-        snprintf(sub, sizeof sub, "Update files are installed  Β·  if Action Man didn't restart, close it and open it again");
+    if (app.upd_apply_sent && apply_age > 30000u)
+        snprintf(sub, sizeof sub, "Update files are installed  Β·  if ActionSTORE Switch didn't restart, close it and open it again");
     else if (app.upd_apply_sent)
-        snprintf(sub, sizeof sub, "%s is installing  Β·  Action Man will restart in a moment", vtag);
+        snprintf(sub, sizeof sub, "%s is installing  Β·  ActionSTORE Switch will restart in a moment", vtag);
     else if (ready)
         snprintf(sub, sizeof sub, "%s is downloaded  Β·  waiting for active downloads to finish, then installing", vtag);
     else if (!strcmp(state, "extracting"))
@@ -3824,7 +3856,7 @@ static void draw_update_prompt(void) {
             fmt_bytes(app.upd_total, b, sizeof b);
             snprintf(line, sizeof line, "%s / %s  Β·  %d%%", a, b, pct);
         } else if (app.upd_apply_sent) {
-            snprintf(line, sizeof line, "%s", apply_age > 15000u ? "Close and reopen Action Man to finish"
+            snprintf(line, sizeof line, "%s", apply_age > 30000u ? "Close and reopen ActionSTORE Switch to finish"
                                                                   : "Launching the updaterβ€¦");
         } else if (ready) {
             snprintf(line, sizeof line, "Ready to install β€” waiting for downloads to finish");
@@ -4504,7 +4536,7 @@ int main(void) {
         snprintf(old, sizeof old, "%s.old", LOG_FALLBACK_FILE);
         rename(LOG_FALLBACK_FILE, old);
     }
-    logmsg("Action Man %s booting", APP_VERSION);
+    logmsg("ActionSTORE Switch %s booting", APP_VERSION);
     memset(&app, 0, sizeof app);
     app.gen = 1;
     app.sort_idx = 0;
@@ -4657,16 +4689,22 @@ int main(void) {
            raced the update and wiped the staged release on old builds. */
         if (!g_job && app.online == 0 && app.status_fails >= 1 && !app.force_inproc &&
             !app.inproc_started && !app.inproc_tried && !app.upd_apply_sent &&
-            (app.last_svc_try == 0 || now - app.last_svc_try > 6000)) {
+            (app.last_svc_try == 0 || now - app.last_svc_try > svc_retry_delay(app.svc_attempts))) {
             request_start_service();
         }
         /* diagnostics hook: /data/switchstore.conf "inproc=1" runs the bundled
            service in-process instead of using elfldr */
         if (app.force_inproc && !app.inproc_tried && !app.upd_apply_sent) try_start_inproc_service();
-        /* the loader took the payload but no service came up: fall back to the
-           in-process copy (only when /data is writable from the sandbox) */
-        if (!g_job && app.online == 0 && !app.inproc_tried && app.svc_sent_ms &&
-            !app.upd_apply_sent && (unsigned int)(now - app.svc_sent_ms) > 10000) {
+        /* The loader took the payload but no service came up within 6 s of the
+           first send: fall back to the in-process copy right away (only when
+           /data is writable from the sandbox). Measuring from the FIRST send
+           matters: the old code measured from the last send, which every 6 s
+           resend reset - 225 consoles in the v2.9.19 reports sat in the
+           "service started from /app0/switchd.elf" loop for up to 15 minutes
+           before the in-process service finally started. */
+        if (!g_job && app.online == 0 && !app.inproc_tried && app.svc_first_sent_ms &&
+            !app.upd_apply_sent && (unsigned int)(now - app.svc_first_sent_ms) > 6000) {
+            logmsg("switchd.elf was accepted by the ELF loader but the console service did not answer within 6s - starting the in-process service");
             try_start_inproc_service();
         }
 
@@ -4755,6 +4793,17 @@ int main(void) {
             app.upd_consent &&
             !strcmp(app.upd_state, "ready") && app.busy_jobs == 0 && !job_active_now() &&
             app.ndl_active == 0 && (app.upd_apply_last == 0 || now - app.upd_apply_last >= 15000)) {
+            request_apply_update();
+        }
+        /* ---- the updater was sent but this app instance is still alive after
+           12 s (the loader did not start it, or the updater died): send it
+           again, up to twice (ActionSTORE PS3 v0.3.14 parity). ---- */
+        if (app.online && !g_job && app.upd_apply_sent && app.upd_apply_at &&
+            app.upd_apply_retries < 2 && (unsigned int)(now - app.upd_apply_at) >= 12000u) {
+            app.upd_apply_retries++;
+            app.upd_apply_sent = 0;
+            app.upd_apply_last = 0;
+            logmsg("update: updater did not restart the app - sending it again (%d/2)", app.upd_apply_retries);
             request_apply_update();
         }
 

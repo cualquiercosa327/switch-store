@@ -41,7 +41,7 @@
 #include <ps5/kernel.h>
 #endif
 
-#define SVC_VERSION "2.9.20"
+#define SVC_VERSION "2.9.21"
 
 /* Console firmware reported by the payload runtime (0 on host builds and in
    the in-process copy inside the title, which does not link libkernel). */
@@ -145,6 +145,180 @@ void mkdir_p(const char* path) {
     }
     mkdir(tmp, 0777);
 }
+
+/* ------------------------------------------------------------------ EglantinePS5 game files folder
+   EglantinePS5 lets the user pick the game files folder in Settings > Game
+   files and keeps that choice in /data/eglantineps5/config/eglantineps5.json
+   ("game_files"); games go to <folder>/roms and updates/DLC to
+   <folder>/updates. The store follows that folder so downloads land where
+   Eglantine looks, and a folder set in the store (Settings) overrides it.
+   The default remains /data/eglantineps5. */
+#ifndef EGL_SETTINGS_FILE
+#define EGL_SETTINGS_FILE "/data/eglantineps5/config/eglantineps5.json"
+#endif
+#ifndef EGL_LEGACY_DIR_FILE
+#define EGL_LEGACY_DIR_FILE "/data/eglantineps5/assets-dir.txt"
+#endif
+#ifndef EGL_ROOT_OVERRIDE_FILE
+#define EGL_ROOT_OVERRIDE_FILE DATA_ROOT "/eglantine-root.txt"
+#endif
+
+static pthread_mutex_t g_egl_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_egl_root[512];
+static char g_egl_roms[560];
+static char g_egl_upd[560];
+static char g_egl_source[24];
+
+/* absolute, no "..", no control/quote characters, trailing slash trimmed; a
+   ".../roms" or ".../updates" folder typed by mistake folds back to its parent
+   (the game files folder). Returns 0 on success. */
+static int egl_normalize_root(const char* in, char* out, size_t cap) {
+    if (!in || !cap) return -1;
+    while (*in == ' ' || *in == '\t' || *in == '\r' || *in == '\n') in++;
+    size_t n = strlen(in);
+    while (n > 0 && (in[n - 1] == ' ' || in[n - 1] == '\t' || in[n - 1] == '\r' || in[n - 1] == '\n')) n--;
+    if (n == 0 || in[0] != '/' || n >= 600) return -1;
+    char tmp[640];
+    memcpy(tmp, in, n);
+    tmp[n] = 0;
+    for (const char* p = tmp; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20 || c == '"' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '<' || c == '>' || c == '|')
+            return -1;
+    }
+    for (char* p = tmp; *p;) {
+        while (*p == '/') p++;
+        char* seg = p;
+        while (*p && *p != '/') p++;
+        if ((size_t)(p - seg) == 2 && seg[0] == '.' && seg[1] == '.') return -1;
+    }
+    size_t l = strlen(tmp);
+    while (l > 1 && tmp[l - 1] == '/') tmp[--l] = 0;
+    size_t cut = 0;
+    if (l > 5 && !strcasecmp(tmp + l - 5, "/roms")) cut = 5;
+    else if (l > 8 && !strcasecmp(tmp + l - 8, "/updates")) cut = 8;
+    if (cut) {
+        tmp[l - cut] = 0;
+        l -= cut;
+        while (l > 1 && tmp[l - 1] == '/') tmp[--l] = 0;
+    }
+    if (tmp[0] != '/' || tmp[1] == 0 || strlen(tmp) + 1 > cap) return -1;
+    snprintf(out, cap, "%s", tmp);
+    return 0;
+}
+
+static int egl_read_first_line(const char* path, char* out, size_t cap) {
+    if (!out || cap < 2) return 0;
+    out[0] = 0;
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t n = fread(out, 1, cap - 1, f);
+    fclose(f);
+    out[n] = 0;
+    char* nl = strpbrk(out, "\r\n");
+    if (nl) *nl = 0;
+    return out[0] != 0;
+}
+
+/* game_files from EglantinePS5's config/eglantineps5.json */
+static int egl_read_settings_root(char* out, size_t cap) {
+    FILE* f = fopen(EGL_SETTINGS_FILE, "rb");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long sz = ftell(f);
+    if (sz <= 0 || sz > 1024 * 1024) { fclose(f); return -1; }
+    fseek(f, 0, SEEK_SET);
+    char* buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return -1; }
+    size_t rd = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[rd] = 0;
+    const char* text = buf;
+    if (rd >= 3 && (unsigned char)text[0] == 0xEF && (unsigned char)text[1] == 0xBB && (unsigned char)text[2] == 0xBF)
+        text += 3;
+    cJSON* root = cJSON_Parse(text);
+    free(buf);
+    if (!root) return -1;
+    cJSON* gf = cJSON_GetObjectItemCaseSensitive(root, "game_files");
+    int ok = -1;
+    if (gf && cJSON_IsString(gf) && gf->valuestring && gf->valuestring[0])
+        ok = egl_normalize_root(gf->valuestring, out, cap);
+    cJSON_Delete(root);
+    return ok;
+}
+
+static void egl_paths_refresh(void) {
+    char root[512] = "", raw[640] = "", norm[512] = "";
+    const char* source = "default";
+    if (egl_read_first_line(EGL_ROOT_OVERRIDE_FILE, raw, sizeof raw) &&
+        egl_normalize_root(raw, norm, sizeof norm) == 0) {
+        snprintf(root, sizeof root, "%s", norm);
+        source = "store";
+    } else if (egl_read_settings_root(norm, sizeof norm) == 0) {
+        snprintf(root, sizeof root, "%s", norm);
+        source = "eglantine";
+    } else if (egl_read_first_line(EGL_LEGACY_DIR_FILE, raw, sizeof raw) &&
+               egl_normalize_root(raw, norm, sizeof norm) == 0) {
+        snprintf(root, sizeof root, "%s", norm);
+        source = "eglantine-legacy";
+    } else if (egl_normalize_root(EGL_ROOT, norm, sizeof norm) == 0) {
+        snprintf(root, sizeof root, "%s", norm);
+        source = "default";
+    }
+    if (!root[0]) snprintf(root, sizeof root, "%s", EGL_ROOT);
+    pthread_mutex_lock(&g_egl_lock);
+    int changed = strcmp(g_egl_root, root) != 0 || strcmp(g_egl_source, source) != 0;
+    if (changed) {
+        snprintf(g_egl_root, sizeof g_egl_root, "%s", root);
+        snprintf(g_egl_roms, sizeof g_egl_roms, "%s/roms", root);
+        snprintf(g_egl_upd, sizeof g_egl_upd, "%s/updates", root);
+        snprintf(g_egl_source, sizeof g_egl_source, "%s", source);
+    }
+    pthread_mutex_unlock(&g_egl_lock);
+    if (changed) slog("eglantine folder: %s (roms + updates, from %s)", root, source);
+}
+
+/* The folder's mount point (e.g. /mnt/usb0 for /mnt/usb0/eden) has to exist;
+   nested folders are created on demand so an unmounted drive is not faked on
+   the root filesystem. */
+static int egl_mount_ok(const char* root) {
+    if (!root || root[0] != '/') return 0;
+    if (access(root, F_OK) == 0) return 1;
+    char mnt[600];
+    if (!strncmp(root, "/mnt/", 5)) {
+        const char* s = root + 5;
+        const char* e = strchr(s, '/');
+        if (!e) e = s + strlen(s);
+        size_t l = (size_t)(e - s);
+        if (l == 0 || l > 200) return 0;
+        snprintf(mnt, sizeof mnt, "/mnt/%.*s", (int)l, s);
+    } else if (!strncmp(root, "/data/", 6)) {
+        snprintf(mnt, sizeof mnt, "/data");
+    } else {
+        const char* e = strchr(root + 1, '/');
+        if (!e) snprintf(mnt, sizeof mnt, "%s", root);
+        else {
+            size_t l = (size_t)(e - root);
+            if (l >= sizeof mnt) return 0;
+            memcpy(mnt, root, l);
+            mnt[l] = 0;
+        }
+    }
+    struct stat st;
+    return stat(mnt, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static void egl_ensure_dirs(void) {
+    if (!egl_mount_ok(g_egl_root)) return;
+    mkdir_p(g_egl_root);
+    mkdir_p(g_egl_roms);
+    mkdir_p(g_egl_upd);
+}
+
+static const char* egl_root(void) { return g_egl_root; }
+static const char* egl_roms(void) { return g_egl_roms; }
+static const char* egl_upd(void) { return g_egl_upd; }
+static const char* egl_source(void) { return g_egl_source; }
 
 int ends_ci(const char* s, const char* suf) {
     if (!s || !suf) return 0;
@@ -445,6 +619,18 @@ static struct curl_slist* doh_pin_list(const char* url, int* out_n) {
 }
 
 /* GET a URL into memory. Returns 0 on transport success (check *status). */
+/* romslab's Cloudflare rule answers 403 to requests without a Referer (it
+   started doing that on 30 Dec 2026: 12k detail fetches and hundreds of crawl
+   pages were failing with 403 in the v2.9.20 reports). A Referer is enough
+   to pass; the UA fallback stays as the second line of defence. */
+static int url_is_romslab(const char* url) {
+    if (!url) return 0;
+    const char* p = strstr(url, "://");
+    p = p ? p + 3 : url;
+    if (!strncasecmp(p, "www.", 4)) p += 4;
+    return !strncasecmp(p, "romslab.com", 11) && (p[11] == '/' || p[11] == ':' || p[11] == 0);
+}
+
 static int curl_get_mem(const char* url, char** out, size_t* outlen, long* status, int timeout, size_t maxbytes) {
     *out = NULL;
     if (outlen) *outlen = 0;
@@ -470,6 +656,7 @@ static int curl_get_mem(const char* url, char** out, size_t* outlen, long* statu
         curl_easy_setopt(c, CURLOPT_USERAGENT, ua_tried ? UA_SIMPLE : UA_CHROME);
         curl_easy_setopt(c, CURLOPT_TIMEOUT, (long)timeout);
         curl_easy_setopt(c, CURLOPT_URL, url);
+        curl_easy_setopt(c, CURLOPT_REFERER, url_is_romslab(url) ? ROMSLAB "/" : NULL);
         if (pin) curl_easy_setopt(c, CURLOPT_RESOLVE, pin);
         curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
         curl_easy_setopt(c, CURLOPT_WRITEDATA, &m);
@@ -506,6 +693,7 @@ static int curl_get_mem(const char* url, char** out, size_t* outlen, long* statu
     }
     curl_easy_setopt(c, CURLOPT_USERAGENT, UA_CHROME);
     curl_easy_setopt(c, CURLOPT_RESOLVE, NULL);
+    curl_easy_setopt(c, CURLOPT_REFERER, NULL);
     curl_pool_release(c);
     if (status) *status = st;
     if (rc != CURLE_OK) {
@@ -578,6 +766,7 @@ static int vcurl_get(vcurl_t* v, const char* url, char** out, size_t* outlen, lo
         curl_easy_setopt(v->c, CURLOPT_USERAGENT, ua_tried ? UA_SIMPLE : UA_CHROME);
         curl_easy_setopt(v->c, CURLOPT_URL, url);
         curl_easy_setopt(v->c, CURLOPT_TIMEOUT, (long)timeout);
+        curl_easy_setopt(v->c, CURLOPT_REFERER, url_is_romslab(url) ? ROMSLAB "/" : NULL);
         if (pin) curl_easy_setopt(v->c, CURLOPT_RESOLVE, pin);
         curl_wd_t wd;
         curl_wd_apply(v->c, &wd, timeout + 15);
@@ -610,6 +799,7 @@ static int vcurl_get(vcurl_t* v, const char* url, char** out, size_t* outlen, lo
     }
     curl_easy_setopt(v->c, CURLOPT_USERAGENT, UA_CHROME);
     curl_easy_setopt(v->c, CURLOPT_RESOLVE, NULL);
+    curl_easy_setopt(v->c, CURLOPT_REFERER, NULL);
     if (status) *status = st;
     if (rc != CURLE_OK) {
         slog("vcurl_get: rc=%d (%s) url=%.140s", (int)rc, curl_easy_strerror(rc), url);
@@ -682,7 +872,7 @@ static void refresh_space(void) {
     g_total_bytes = 0;
 #else
     struct statvfs vfs;
-    if (statvfs(EGL_ROOT, &vfs) == 0) {
+    if (statvfs(egl_root(), &vfs) == 0) {
         g_free_bytes = (double)vfs.f_bavail * (double)vfs.f_frsize;
         g_total_bytes = (double)vfs.f_blocks * (double)vfs.f_frsize;
     }
@@ -1181,6 +1371,7 @@ static void probe_wp_totals_url(const char* url, wp_totals_t* t) {
         m.data[0] = 0;
         curl_easy_setopt(c, CURLOPT_USERAGENT, ua_tried ? UA_SIMPLE : UA_CHROME);
         curl_easy_setopt(c, CURLOPT_URL, url);
+        curl_easy_setopt(c, CURLOPT_REFERER, url_is_romslab(url) ? ROMSLAB "/" : NULL);
         if (pin) curl_easy_setopt(c, CURLOPT_RESOLVE, pin);
         curl_wd_t wd;
         curl_wd_apply(c, &wd, 10 + 8);
@@ -1212,6 +1403,7 @@ static void probe_wp_totals_url(const char* url, wp_totals_t* t) {
     }
     curl_easy_setopt(c, CURLOPT_USERAGENT, UA_CHROME);
     curl_easy_setopt(c, CURLOPT_RESOLVE, NULL);
+    curl_easy_setopt(c, CURLOPT_REFERER, NULL);
     curl_dispose(c);
     free(m.data);
 }
@@ -2261,11 +2453,11 @@ static int is_installed(int wp_id) {
    older builds) are left alone - they were never mapped. */
 
 static const char* lib_dir_token(const char* dest_dir) {
-    return strcmp(dest_dir, EGL_UPD) == 0 ? "updates" : "roms";
+    return strcmp(dest_dir, egl_upd()) == 0 ? "updates" : "roms";
 }
 
 static const char* lib_dir_path(const char* token) {
-    return strcmp(token, "updates") == 0 ? EGL_UPD : EGL_ROMS;
+    return strcmp(token, "updates") == 0 ? egl_upd() : egl_roms();
 }
 
 static int lib_scan_names(const char* dir, char (*out)[200], int max) {
@@ -3621,6 +3813,23 @@ static job_t* job_by_id_locked(int id) {
     for (int i = 0; i < MAX_JOBS; i++)
         if (g_jobs[i].used && g_jobs[i].id == id) return &g_jobs[i];
     return NULL;
+}
+
+/* Any job still downloading / unpacking / paused? The Eglantine folder is only
+   re-read from config while nothing is writing into it. */
+static int jobs_active(void) {
+    int busy = 0;
+    pthread_mutex_lock(&g_jobs_lock);
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (!g_jobs[i].used) continue;
+        int s = g_jobs[i].state;
+        if (s == JS_NONE || s == JS_BROWSER || s == JS_DOWNLOADING || s == JS_EXTRACTING || s == JS_PAUSED) {
+            busy = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_jobs_lock);
+    return busy;
 }
 
 static void job_set_message(job_t* j, const char* msg) {
@@ -5186,7 +5395,7 @@ static void migrate_walk(const char* root, const char* root_token, const char* d
            explicit update signal moves a file to updates/ (ambiguous files
            are never yanked out of roms). */
         int target_upd = in_updates ? 1 : (cls == 1);
-        const char* target_root = target_upd ? EGL_UPD : EGL_ROMS;
+        const char* target_root = target_upd ? egl_upd() : egl_roms();
         const char* target_token = target_upd ? "updates" : "roms";
         char dst[900];
         snprintf(dst, sizeof dst, "%s/%s", target_root, e->d_name);
@@ -5219,11 +5428,12 @@ static void migrate_walk(const char* root, const char* root_token, const char* d
 }
 
 static void migrate_eglantine_layout(void) {
+    if (!egl_mount_ok(egl_root())) return;
     int moved = 0;
-    mkdir_p(EGL_ROMS);
-    mkdir_p(EGL_UPD);
-    migrate_walk(EGL_ROMS, "roms", EGL_ROMS, 0, "", &moved);
-    migrate_walk(EGL_UPD, "updates", EGL_UPD, 0, "", &moved);
+    mkdir_p(egl_roms());
+    mkdir_p(egl_upd());
+    migrate_walk(egl_roms(), "roms", egl_roms(), 0, "", &moved);
+    migrate_walk(egl_upd(), "updates", egl_upd(), 0, "", &moved);
     if (moved > 0) slog("migrate: Eglantine layout fixed for %d file(s)", moved);
 }
 
@@ -5400,7 +5610,7 @@ static void* job_thread_main(void* arg) {
     }
     if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
     int job_is_update = (!strcmp(j->kind, "update") || !strcmp(j->kind, "dlc"));
-    const char* dest_dir = job_is_update ? EGL_UPD : EGL_ROMS;
+    const char* dest_dir = job_is_update ? egl_upd() : egl_roms();
     char archive_path[700];
     snprintf(archive_path, sizeof archive_path, DL_DIR "/%s", saved);
     pthread_mutex_lock(&g_jobs_lock);
@@ -5416,21 +5626,21 @@ static void* job_thread_main(void* arg) {
     j->dialog_opened = 0;
     pthread_mutex_unlock(&g_jobs_lock);
 
-    mkdir_p(EGL_ROMS);
-    mkdir_p(EGL_UPD);
+    mkdir_p(egl_roms());
+    mkdir_p(egl_upd());
     /* remember what is already in both folders so only this job's new files get
        mapped to its wp id (Library delete / installed bookkeeping) */
     enum { PRE_MAX = 512 };
     char (*before_roms)[200] = calloc(PRE_MAX, 200);
     char (*before_upds)[200] = calloc(PRE_MAX, 200);
-    int before_roms_n = before_roms ? lib_scan_names(EGL_ROMS, before_roms, PRE_MAX) : 0;
-    int before_upds_n = before_upds ? lib_scan_names(EGL_UPD, before_upds, PRE_MAX) : 0;
+    int before_roms_n = before_roms ? lib_scan_names(egl_roms(), before_roms, PRE_MAX) : 0;
+    int before_upds_n = before_upds ? lib_scan_names(egl_upd(), before_upds, PRE_MAX) : 0;
     /* A direct .nsp/.xci/.nsz/.nup download is not an archive: move it as-is,
        still routing an update-named file into updates/. */
     if (is_rom_file(saved)) {
         int cls = rom_path_classify(saved);
         int is_upd = cls >= 0 ? cls : job_is_update;
-        const char* target = is_upd ? EGL_UPD : EGL_ROMS;
+        const char* target = is_upd ? egl_upd() : egl_roms();
         char dest[760];
         snprintf(dest, sizeof dest, "%s/%s", target, saved);
         if (move_file(archive_path, dest) != 0) {
@@ -5447,8 +5657,8 @@ static void* job_thread_main(void* arg) {
         extract_req_t ex;
         memset(&ex, 0, sizeof ex);
         ex.archive_path = archive_path;
-        ex.dest_dir = EGL_ROMS;
-        ex.update_dir = EGL_UPD;
+        ex.dest_dir = egl_roms();
+        ex.update_dir = egl_upd();
         ex.default_update = job_is_update;
         ex.cancel = &j->cancel;
         ex.done_bytes = &j->got;
@@ -5469,9 +5679,9 @@ static void* job_thread_main(void* arg) {
             }
             return NULL;
         }
-        slog("job %d: unpacked %s -> %s + %s", job_id, saved, EGL_ROMS, EGL_UPD);
-        if (before_roms) lib_record_new_files(j->wp_id, EGL_ROMS, before_roms, before_roms_n);
-        if (before_upds) lib_record_new_files(j->wp_id, EGL_UPD, before_upds, before_upds_n);
+        slog("job %d: unpacked %s -> %s + %s", job_id, saved, egl_roms(), egl_upd());
+        if (before_roms) lib_record_new_files(j->wp_id, egl_roms(), before_roms, before_roms_n);
+        if (before_upds) lib_record_new_files(j->wp_id, egl_upd(), before_upds, before_upds_n);
     }
     free(before_roms);
     free(before_upds);
@@ -5501,6 +5711,11 @@ static void* job_thread(void* arg) {
 static int create_job(int wp_id, const char* title, const char* url, const char* host, const char* kind,
                       const char* expected_filename, char* err, size_t errcap) {
     if (!url || !*url) { snprintf(err, errcap, "missing url"); return -1; }
+    if (!egl_mount_ok(egl_root())) {
+        snprintf(err, errcap, "Eglantine folder not reachable: %.120s - set the game files folder in Library (Triangle)",
+                 egl_root());
+        return -1;
+    }
     char cleaned[2400];
     clean_url(url, cleaned, sizeof cleaned);
     if (!cleaned[0] || !url_is_http(cleaned)) { snprintf(err, errcap, "bad download url"); return -1; }
@@ -6929,10 +7144,16 @@ static void diag_upload_now(const char* reason_in) {
             SVC_VERSION, install_id, reason, ts);
     fprintf(out, "firmware: %s (0x%08x)\n", fwstr, fw);
     fprintf(out, "games: visible=%d total=%d excluded=%d pending=%d\n", visible, total, excluded, pending);
-    fprintf(out, "crawl: running=%d page=%d/%d err=%s\nupdate: %s %s\n",
-            g_crawling ? 1 : 0, g_crawl_page, g_crawl_pages, g_crawl_err, upd_state, upd_version);
-    diag_append_tail(out, "App log", EGL_ROOT "/switchstore.log", 40000);
-    diag_append_tail(out, "App log (previous)", EGL_ROOT "/switchstore.log.old", 20000);
+    fprintf(out, "crawl: running=%d page=%d/%d err=%s\nupdate: %s %s\neglantine: root=%s roms=%s updates=%s source=%s\n",
+            g_crawling ? 1 : 0, g_crawl_page, g_crawl_pages, g_crawl_err, upd_state, upd_version,
+            egl_root(), egl_roms(), egl_upd(), egl_source());
+    {
+        char alog[700], alog_old[720];
+        snprintf(alog, sizeof alog, "%s/switchstore.log", egl_root());
+        snprintf(alog_old, sizeof alog_old, "%s/switchstore.log.old", egl_root());
+        diag_append_tail(out, "App log", alog, 40000);
+        diag_append_tail(out, "App log (previous)", alog_old, 20000);
+    }
     diag_append_tail(out, "App log (sandbox fallback)", "/download0/switchstore/app.log", 20000);
     diag_append_tail(out, "Service log", LOG_FILE, 120000);
     diag_append_tail(out, "Service log (previous)", LOG_FILE ".1", 40000);
@@ -7175,10 +7396,81 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         _exit(0);
 #endif
     }
+    if (!strcmp(path, "/api/eglantine-root") && !strcmp(method, "POST")) {
+        if (jobs_active()) {
+            respond_err(fd, 409, "a download is running - wait for it to finish before changing the folder");
+            return;
+        }
+        cJSON* root = (body && bodylen) ? cJSON_ParseWithLength(body, bodylen) : NULL;
+        if (!root) {
+            root = cJSON_CreateObject();
+            cJSON_AddStringToObject(root, "path", "");
+        }
+        const char* raw = js(root, "path");
+        char norm[512] = "";
+        int clearing = 1, bad = 0;
+        for (const char* p = raw; *p; p++)
+            if (*p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') { clearing = 0; break; }
+        if (!clearing && egl_normalize_root(raw, norm, sizeof norm) != 0) bad = 1;
+        if (!bad) {
+            if (clearing) {
+                unlink(EGL_ROOT_OVERRIDE_FILE);
+                slog("eglantine folder: store override cleared");
+            } else {
+                mkdir_p(DATA_ROOT);
+                char tmpf[700];
+                snprintf(tmpf, sizeof tmpf, "%s.tmp", EGL_ROOT_OVERRIDE_FILE);
+                int saved = 0;
+                FILE* f = fopen(tmpf, "wb");
+                if (f) {
+                    size_t len = strlen(norm);
+                    if (fwrite(norm, 1, len, f) == len && fwrite("\n", 1, 1, f) == 1) saved = 1;
+                    fclose(f);
+                    if (saved && rename(tmpf, EGL_ROOT_OVERRIDE_FILE) != 0) { unlink(tmpf); saved = 0; }
+                    else if (!saved) unlink(tmpf);
+                }
+                if (!saved) {
+                    cJSON_Delete(root);
+                    respond_err(fd, 500, "could not save the folder");
+                    return;
+                }
+                slog("eglantine folder: store override set to %s", norm);
+            }
+            egl_paths_refresh();
+            egl_ensure_dirs();
+            refresh_space();
+        }
+        cJSON_Delete(root);
+        if (bad) {
+            respond_err(fd, 400, "path must be an absolute folder (e.g. /mnt/ext1/eden or /data/eglantineps5; .../roms is fine too)");
+            return;
+        }
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddBoolToObject(o, "ok", 1);
+        cJSON_AddStringToObject(o, "root", egl_root());
+        cJSON_AddStringToObject(o, "roms", egl_roms());
+        cJSON_AddStringToObject(o, "updates", egl_upd());
+        cJSON_AddStringToObject(o, "source", egl_source());
+        cJSON_AddBoolToObject(o, "present", access(egl_root(), F_OK) == 0);
+        cJSON_AddBoolToObject(o, "usable", egl_mount_ok(egl_root()));
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
     if (!strcmp(path, "/api/status")) {
+        if (!jobs_active()) {
+            egl_paths_refresh();
+            egl_ensure_dirs();
+            refresh_space();
+        }
         cJSON* o = cJSON_CreateObject();
         cJSON_AddStringToObject(o, "service", "switchd");
         cJSON_AddStringToObject(o, "version", SVC_VERSION);
+        cJSON_AddStringToObject(o, "eglRoot", egl_root());
+        cJSON_AddStringToObject(o, "eglRoms", egl_roms());
+        cJSON_AddStringToObject(o, "eglUpdates", egl_upd());
+        cJSON_AddStringToObject(o, "eglSource", egl_source());
+        cJSON_AddBoolToObject(o, "eglUsable", egl_mount_ok(egl_root()));
         {
             char fwstr[32];
             fw_version_str(fw_version(), fwstr, sizeof fwstr);
@@ -7548,7 +7840,7 @@ static void handle_api(int fd, const char* method, const char* path, const char*
             respond_err(fd, 400, "bad library entry");
             return;
         }
-        const char* base = is_upd ? EGL_UPD : EGL_ROMS;
+        const char* base = is_upd ? egl_upd() : egl_roms();
         const char* dtoken = is_upd ? "updates" : "roms";
         char p[700];
         snprintf(p, sizeof p, "%s/%s", base, name);
@@ -7594,7 +7886,7 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         /* simple scan of the two Eglantine folders */
         cJSON* o = cJSON_CreateObject();
         cJSON* arr = cJSON_CreateArray();
-        const char* dirs[2] = {EGL_ROMS, EGL_UPD};
+        const char* dirs[2] = {egl_roms(), egl_upd()};
         for (int di = 0; di < 2; di++) {
             DIR* d = opendir(dirs[di]);
             if (!d) continue;
@@ -7710,9 +8002,6 @@ int switchd_main(void) {
     mkdir_p(COVERS_DIR);
     mkdir_p(POSTS_DIR);
     mkdir_p(DL_DIR);
-    mkdir_p(EGL_ROOT);
-    mkdir_p(EGL_ROMS);
-    mkdir_p(EGL_UPD);
 
     /* Claim the service port BEFORE any cleanup or catalogue work. A second
        switchd (elfldr payload launched twice, or the app starting the service
@@ -7744,9 +8033,11 @@ int switchd_main(void) {
         slog("switchd %s starting (firmware %s, 0x%08x)", SVC_VERSION, fwstr, fw);
     }
     install_id_get();
+    egl_paths_refresh();
+    egl_ensure_dirs();
     sweep_download_dir();
-    sweep_archive_files(EGL_ROMS);
-    sweep_archive_files(EGL_UPD);
+    sweep_archive_files(egl_roms());
+    sweep_archive_files(egl_upd());
     migrate_eglantine_layout();
     cleanup_legacy_switchstore();
     refresh_space();

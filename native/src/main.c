@@ -36,7 +36,7 @@
 #include "audio.h"
 #include "brand_am.h"
 
-#define APP_VERSION "2.9.20"
+#define APP_VERSION "2.9.21"
 #define SERVICE_BASE "http://127.0.0.1:34279"
 /* The title's own package is mounted read-only at /app0 on every loader
    (ShadowMountPlus, fake apps), so the bundled payloads live there. /data is
@@ -172,7 +172,7 @@ typedef struct { char name[200]; long long size; } egl_entry_t;
 typedef enum {
     J_NONE = 0, J_STATUS, J_CATS, J_CATALOG, J_COVER, J_DETAIL, J_START_DL, J_START_TEST, J_JOB, J_JOBS,
     J_CANCEL, J_PAUSE, J_RESUME, J_OPENED, J_START_SVC, J_STOP_SVC, J_LIB, J_LIB_DEL, J_APPLY_UPD, J_UPD_CHECK,
-    J_UPD_INSTALL, J_DIAG
+    J_UPD_INSTALL, J_DIAG, J_SET_EGL
 } jkind_t;
 
 typedef struct job {
@@ -198,6 +198,8 @@ typedef struct job {
     char s_upd_notes[UPD_NOTES_MAX];
     double s_upd_got, s_upd_total;
     int s_busy_jobs;
+    char s_egl_root[256], s_egl_roms[256], s_egl_upd[256], s_egl_source[24];
+    int s_egl_usable;
 
     /* library listing from the service (authoritative /data/eglantineps5 scan) */
     egl_entry_t l_roms[120];
@@ -263,6 +265,12 @@ typedef struct {
     char crawl_err[200];
     double free_bytes, total_bytes;
     int free_known;
+    /* EglantinePS5 game files folder (reported by the service; editable in Library) */
+    char egl_root[256], egl_roms[256], egl_upd[256], egl_source[24];
+    int egl_usable;
+    int path_save_pending;      /* POST /api/eglantine-root queued or in flight */
+    int path_save_queued;
+    char path_pending[256];
 
     /* categories */
     category_t cats[20];
@@ -287,6 +295,9 @@ typedef struct {
     char search_edit[64];
     int search_open;
     int search_kr, search_kc;
+    /* game files folder editor: reuses the on-screen keyboard overlay */
+    int path_mode;
+    char path_edit[256];
 
     /* covers */
     cover_entry_t covers[COVER_CACHE];
@@ -415,6 +426,12 @@ static egl_entry_t g_egl_roms[120];
 static int g_egl_roms_n;
 static egl_entry_t g_egl_upd[120];
 static int g_egl_upd_n;
+
+/* Effective EglantinePS5 folders shown in the UI (service status first, the
+   default paths until the first status answer arrives). */
+static const char* egl_root_ui(void) { return app.egl_root[0] ? app.egl_root : EGL_ROOT; }
+static const char* egl_roms_ui(void) { return app.egl_roms[0] ? app.egl_roms : EGL_ROMS; }
+static const char* egl_upd_ui(void) { return app.egl_upd[0] ? app.egl_upd : EGL_UPD; }
 
 static void sort_egl_entries(egl_entry_t* out, int n) {
     for (int i = 1; i < n; i++) {
@@ -719,6 +736,8 @@ static void cover_mark_bad(int media) {
 
 static int start_job(job_t* j);
 static void request_diag_upload(const char* reason);
+static void rescan_egl(void);
+static void request_set_egl_root(const char* path);
 
 static int thread_main(void* arg) {
     job_t* j = (job_t*)arg;
@@ -755,6 +774,11 @@ static int thread_main(void* arg) {
                 snprintf(j->s_upd_notes, sizeof j->s_upd_notes, "%s", jstr(jget(root, "updateNotes"), ""));
                 j->s_upd_got = jnum(jget(root, "updateGot"), 0);
                 j->s_upd_total = jnum(jget(root, "updateTotal"), 0);
+                snprintf(j->s_egl_root, sizeof j->s_egl_root, "%s", jstr(jget(root, "eglRoot"), ""));
+                snprintf(j->s_egl_roms, sizeof j->s_egl_roms, "%s", jstr(jget(root, "eglRoms"), ""));
+                snprintf(j->s_egl_upd, sizeof j->s_egl_upd, "%s", jstr(jget(root, "eglUpdates"), ""));
+                snprintf(j->s_egl_source, sizeof j->s_egl_source, "%s", jstr(jget(root, "eglSource"), ""));
+                j->s_egl_usable = jbool(jget(root, "eglUsable"), 1);
                 json_free(root);
                 j->ok = 1;
             }
@@ -1047,6 +1071,36 @@ static int thread_main(void* arg) {
             j->ok = ok;
             if (!ok && !j->err[0]) snprintf(j->err, sizeof j->err, "service refused the delete (HTTP %d)", status);
         }
+    } else if (j->kind == J_SET_EGL) {
+        snprintf(url, sizeof url, "%s/api/eglantine-root", SERVICE_BASE);
+        char esc[600], body[700];
+        json_escape_str(j->s1, esc, sizeof esc);
+        snprintf(body, sizeof body, "{\"path\":\"%s\"}", esc);
+        if (http_request("POST", url, NULL, body, &r, err, sizeof err) != 0) {
+            snprintf(j->err, sizeof j->err, "%s", err);
+        } else {
+            int ok = r.status == 200;
+            int status = (int)r.status;
+            if (r.body) {
+                jval* root = json_parse(r.body);
+                if (root) {
+                    ok = jbool(jget(root, "ok"), ok);
+                    if (!ok) {
+                        snprintf(j->err, sizeof j->err, "%s", jstr(jget(root, "error"), "service refused the folder"));
+                    } else {
+                        snprintf(j->s_egl_root, sizeof j->s_egl_root, "%s", jstr(jget(root, "root"), ""));
+                        snprintf(j->s_egl_roms, sizeof j->s_egl_roms, "%s", jstr(jget(root, "roms"), ""));
+                        snprintf(j->s_egl_upd, sizeof j->s_egl_upd, "%s", jstr(jget(root, "updates"), ""));
+                        snprintf(j->s_egl_source, sizeof j->s_egl_source, "%s", jstr(jget(root, "source"), ""));
+                        j->s_egl_usable = jbool(jget(root, "usable"), 0);
+                    }
+                    json_free(root);
+                }
+            }
+            http_resp_free(&r);
+            j->ok = ok;
+            if (!ok && !j->err[0]) snprintf(j->err, sizeof j->err, "service refused the folder (HTTP %d)", status);
+        }
     } else if (j->kind == J_APPLY_UPD) {
         char e[240] = {0};
         const char* paths[4] = {UPDATER_ELF_STAGE, UPDATER_ELF_APP, UPDATER_ELF_1, UPDATER_ELF_2};
@@ -1282,34 +1336,75 @@ static const char* const KB_ROWS[4][10] = {
     {"A", "S", "D", "F", "G", "H", "J", "K", "L", "-"},
     {"Z", "X", "C", "V", "B", "N", "M", ".", "'", "DEL"},
 };
-static const char* const KB_BOTTOM[3] = {"SPACE", "CLEAR", "SEARCH"};
+/* folder-path keyboard (ONLY lowercase + '/'): paths are case sensitive */
+static const char* const KB_PATH_ROWS[4][10] = {
+    {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"},
+    {"a", "b", "c", "d", "e", "f", "g", "h", "i", "j"},
+    {"k", "l", "m", "n", "o", "p", "q", "r", "s", "t"},
+    {"u", "v", "w", "x", "y", "z", "/", "_", "-", "DEL"},
+};
+/* bottom keyboard labels are picked inline (SPACE / CLEAR / SEARCH or SAVE) */
+
+static char* kb_buf(void) { return app.path_mode ? app.path_edit : app.search_edit; }
+static size_t kb_cap(void) { return app.path_mode ? sizeof app.path_edit : sizeof app.search_edit; }
 
 static void search_append(const char* s) {
     if (!s || !*s) return;
-    size_t cur = strlen(app.search_edit);
-    for (const unsigned char* p = (const unsigned char*)s; *p && cur + 1 < sizeof app.search_edit; p++) {
+    char* buf = kb_buf();
+    size_t cap = kb_cap();
+    size_t cur = strlen(buf);
+    for (const unsigned char* p = (const unsigned char*)s; *p && cur + 1 < cap; p++) {
         unsigned char c = *p;
         if (c < 0x20) continue;
-        if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 32);
-        app.search_edit[cur++] = (char)c;
+        if (!app.path_mode && c >= 'a' && c <= 'z') c = (unsigned char)(c - 32);
+        buf[cur++] = (char)c;
     }
-    app.search_edit[cur] = 0;
+    buf[cur] = 0;
 }
 
 static void search_backspace(void) {
-    size_t n = strlen(app.search_edit);
+    char* buf = kb_buf();
+    size_t n = strlen(buf);
     if (!n) return;
     n--;
-    while (n > 0 && ((unsigned char)app.search_edit[n] & 0xC0) == 0x80) n--;
-    app.search_edit[n] = 0;
+    while (n > 0 && ((unsigned char)buf[n] & 0xC0) == 0x80) n--;
+    buf[n] = 0;
 }
 
 static void search_close(void) {
     app.search_open = 0;
+    app.path_mode = 0;
     SDL_StopTextInput();
 }
 
 static void search_apply(void) {
+    if (app.path_mode) {
+        char p[256];
+        snprintf(p, sizeof p, "%s", app.path_edit);
+        char* q = p;
+        while (*q == ' ' || *q == '\t') q++;
+        size_t n = strlen(q);
+        while (n > 0 && (q[n - 1] == ' ' || q[n - 1] == '\t' || q[n - 1] == '\r' || q[n - 1] == '\n')) q[--n] = 0;
+        int bad = 0;
+        if (*q) {
+            if (q[0] != '/') bad = 1;
+            for (const char* c = q; *c && !bad; c++)
+                if ((unsigned char)*c < 0x20 || *c == '"' || *c == '\\') bad = 1;
+        }
+        app.search_open = 0;
+        app.path_mode = 0;
+        SDL_StopTextInput();
+        if (bad) {
+            snprintf(app.lib_note, sizeof app.lib_note, "Folder path must start with / and have no quotes or backslashes");
+            app.lib_note_err = 1;
+            app.lib_note_ms = SDL_GetTicks();
+            logmsg("folder: rejected '%s'", q);
+            return;
+        }
+        logmsg("folder: requested '%s'%s", q, *q ? "" : " (auto)");
+        request_set_egl_root(q);
+        return;
+    }
     char* s = app.search_edit;
     while (*s == ' ') s++;
     size_t n = strlen(s);
@@ -1326,10 +1421,23 @@ static void search_apply(void) {
 static void search_open_overlay(void) {
     if (!app.online) return;
     snprintf(app.search_edit, sizeof app.search_edit, "%s", app.search);
+    app.path_mode = 0;
     app.search_open = 1;
     app.search_kr = 2;
     app.search_kc = 0;
     SDL_StartTextInput();
+}
+
+/* Game files folder editor (opened with Triangle on the Library tab). */
+static void path_open_overlay(void) {
+    if (!app.online) return;
+    snprintf(app.path_edit, sizeof app.path_edit, "%s", app.egl_root);
+    app.path_mode = 1;
+    app.search_open = 1;
+    app.search_kr = 2;
+    app.search_kc = 0;
+    SDL_StartTextInput();
+    logmsg("folder editor opened (current %s)", app.egl_root[0] ? app.egl_root : "auto");
 }
 
 static void request_status(void) {
@@ -1596,6 +1704,24 @@ static void request_library_delete(void) {
     }
     app.lib_confirm = 2; /* request in flight: the overlay ignores input until it answers */
     if (!start_job(j)) app.lib_confirm = 1;
+}
+
+/* Change the EglantinePS5 game files folder the store downloads into (empty =
+   follow EglantinePS5's own setting / the default folder again). */
+static void request_set_egl_root(const char* path) {
+    if (!path) path = "";
+    if (g_job) {
+        snprintf(app.path_pending, sizeof app.path_pending, "%s", path);
+        app.path_save_pending = 1;
+        app.path_save_queued = 1;
+        return;
+    }
+    job_t* j = calloc(1, sizeof(job_t));
+    if (!j) return;
+    j->kind = J_SET_EGL;
+    snprintf(j->s1, sizeof j->s1, "%s", path);
+    app.path_save_pending = 1;
+    if (!start_job(j)) app.path_save_pending = 0;
 }
 
 /* Ask the console service to upload a combined app+service+updater diagnostic
@@ -1899,6 +2025,19 @@ static void consume_job(job_t* j) {
             app.crawl_pages = j->s_cpages;
             app.crawl_total = j->s_ctotal;
             app.installed_count = j->s_installed;
+            {
+                int path_changed = j->s_egl_root[0] && strcmp(app.egl_root, j->s_egl_root) != 0;
+                if (j->s_egl_root[0]) snprintf(app.egl_root, sizeof app.egl_root, "%s", j->s_egl_root);
+                snprintf(app.egl_roms, sizeof app.egl_roms, "%s", j->s_egl_roms[0] ? j->s_egl_roms : EGL_ROMS);
+                snprintf(app.egl_upd, sizeof app.egl_upd, "%s", j->s_egl_upd[0] ? j->s_egl_upd : EGL_UPD);
+                snprintf(app.egl_source, sizeof app.egl_source, "%s", j->s_egl_source);
+                app.egl_usable = j->s_egl_usable;
+                if (path_changed) {
+                    logmsg("game files folder: %s (source %s)", app.egl_root, app.egl_source);
+                    rescan_egl();
+                    app.lib_last_poll = 0;
+                }
+            }
             app.verifying = j->s_verifying;
             app.verify_pending = j->s_vpending;
             app.catalog_total = j->s_cattotal;
@@ -2285,6 +2424,34 @@ static void consume_job(job_t* j) {
                    j->err[0] ? j->err : "unknown");
         }
         app.lib_note_ms = SDL_GetTicks();
+    } else if (j->kind == J_SET_EGL) {
+        app.path_save_pending = 0;
+        if (j->ok) {
+            int changed = strcmp(app.egl_root, j->s_egl_root) != 0;
+            snprintf(app.egl_root, sizeof app.egl_root, "%s", j->s_egl_root);
+            snprintf(app.egl_roms, sizeof app.egl_roms, "%s", j->s_egl_roms);
+            snprintf(app.egl_upd, sizeof app.egl_upd, "%s", j->s_egl_upd);
+            snprintf(app.egl_source, sizeof app.egl_source, "%s", j->s_egl_source);
+            app.egl_usable = j->s_egl_usable;
+            logmsg("game files folder: %s (roms=%s updates=%s source=%s usable=%d)", app.egl_root,
+                   app.egl_roms, app.egl_upd, app.egl_source, app.egl_usable);
+            if (!app.egl_usable)
+                snprintf(app.lib_note, sizeof app.lib_note, "Folder saved, but not reachable: %s", app.egl_root);
+            else
+                snprintf(app.lib_note, sizeof app.lib_note, "Game files folder: %s", app.egl_root);
+            app.lib_note_err = !app.egl_usable;
+            app.lib_note_ms = SDL_GetTicks();
+            if (changed) {
+                rescan_egl();
+                app.lib_last_poll = 0;
+            }
+        } else {
+            snprintf(app.lib_note, sizeof app.lib_note, "Folder not changed: %s",
+                     j->err[0] ? j->err : "request failed");
+            app.lib_note_err = 1;
+            app.lib_note_ms = SDL_GetTicks();
+            logmsg("game files folder change failed: %s", j->err);
+        }
     } else if (j->kind == J_APPLY_UPD) {
         if (j->ok) {
             app.upd_apply_sent = 1;
@@ -3116,19 +3283,21 @@ static void draw_search_overlay(void) {
     ui_round_rect_grad(px, py, pw, ph, 26, 0xFF1C1C20u, 0xFF101012u);
     ui_round_rect_outline(px, py, pw, ph, 26, 1, C_LINE);
 
-    ui_text(F_TINY, px + 54, py + 32, "SEARCH GAMES", C_TEXT3);
-    ui_text(F_TITLE, px + 54, py + 52, "Find a game", C_TEXT);
+    ui_text(F_TINY, px + 54, py + 32, app.path_mode ? "EGLANTINEPS5  ·  GAME FILES FOLDER" : "SEARCH GAMES", C_TEXT3);
+    ui_text(F_TITLE, px + 54, py + 52, app.path_mode ? "Download folder" : "Find a game", C_TEXT);
 
+    const char* kbuf = kb_buf();
     const int fx = px + 54, fy = py + 102, fw = pw - 108, fh = 64;
     ui_round_rect(fx, fy, fw, fh, 18, C_FIELD_OPEN);
     ui_round_rect_outline(fx, fy, fw, fh, 18, 1, 0x30FFFFFFu);
-    if (app.search_edit[0]) {
-        ui_text_clip(F_TITLE, fx + 26, fy + (fh - ui_text_h(F_TITLE)) / 2 - 1, fw - 60, app.search_edit, C_TEXT);
+    if (kbuf[0]) {
+        ui_text_clip(F_TITLE, fx + 26, fy + (fh - ui_text_h(F_TITLE)) / 2 - 1, fw - 60, kbuf, C_TEXT);
     } else {
-        ui_text(F_MED, fx + 26, fy + (fh - ui_text_h(F_MED)) / 2 - 1, "Type a game name below", C_MUTED);
+        ui_text(F_MED, fx + 26, fy + (fh - ui_text_h(F_MED)) / 2 - 1,
+                app.path_mode ? "/data/eglantineps5 or /mnt/ext1/eden (empty = auto)" : "Type a game name below", C_MUTED);
     }
-    if ((SDL_GetTicks() / 500) % 2 == 0 || !app.search_edit[0]) {
-        int qw = app.search_edit[0] ? ui_text_w(F_TITLE, app.search_edit) : 0;
+    if ((SDL_GetTicks() / 500) % 2 == 0 || !kbuf[0]) {
+        int qw = kbuf[0] ? ui_text_w(F_TITLE, kbuf) : 0;
         int cx = fx + 26 + qw + 3;
         if (cx > fx + fw - 26) cx = fx + fw - 26;
         ui_rect(cx, fy + 14, 2, fh - 28, C_WHITE);
@@ -3140,7 +3309,7 @@ static void draw_search_overlay(void) {
     const int ky0 = py + 196;
     for (int r = 0; r < 4; r++) {
         for (int c = 0; c < 10; c++) {
-            const char* k = KB_ROWS[r][c];
+            const char* k = app.path_mode ? KB_PATH_ROWS[r][c] : KB_ROWS[r][c];
             int x = kx0 + c * (kw + gx);
             int y = ky0 + r * (kh + gy);
             int sel = (app.search_kr == r && app.search_kc == c);
@@ -3156,6 +3325,7 @@ static void draw_search_overlay(void) {
 
     const int by = ky0 + 4 * (kh + gy) + 8;
     const int bw[3] = {600, 290, 380};
+    const char* bottom[3] = {"SPACE", "CLEAR", app.path_mode ? "SAVE" : "SEARCH"};
     int bx = kx0;
     for (int c = 0; c < 3; c++) {
         int sel = (app.search_kr == 4 && app.search_kc == c);
@@ -3163,8 +3333,8 @@ static void draw_search_overlay(void) {
         ui_round_rect(bx, by, bw[c], kh, 15, sel ? C_WHITE : (c == 2 ? 0x2B46D6B0u : C_FIELD));
         if (!sel) ui_round_rect_outline(bx, by, bw[c], kh, 15, 1, c == 2 ? 0x8046D6B0u : 0x22FFFFFFu);
         uint32_t col = sel ? C_DARK : (c == 2 ? C_GREEN : C_TEXT);
-        int tw = ui_text_w(F_MED, KB_BOTTOM[c]);
-        ui_text(F_MED, bx + (bw[c] - tw) / 2, by + (kh - ui_text_h(F_MED)) / 2 - 1, KB_BOTTOM[c], col);
+        int tw = ui_text_w(F_MED, bottom[c]);
+        ui_text(F_MED, bx + (bw[c] - tw) / 2, by + (kh - ui_text_h(F_MED)) / 2 - 1, bottom[c], col);
         bx += bw[c] + gx;
     }
 
@@ -3313,7 +3483,11 @@ static void draw_job_panel(int x, int y, int w, int h) {
         ui_text(F_TITLE, tx, ty, "In Eglantine", C_GREEN);
         ui_text(F_SM, tx, ty + 44, "Reopen EglantinePS5 and open its Library β€” the game is there.", C_TEXT2);
         if (app.job_saved[0]) ui_text_clip(F_SMALL, tx, ty + 86, innerw, app.job_saved, C_TEXT3);
-        ui_text(F_SMALL, tx, ty + 116, "Games: /data/eglantineps5/roms  Β·  Updates & DLC: /data/eglantineps5/updates", C_TEXT3);
+        {
+            char pl[400];
+            snprintf(pl, sizeof pl, "Games: %s  ·  Updates & DLC: %s", egl_roms_ui(), egl_upd_ui());
+            ui_text_clip(F_SMALL, tx, ty + 116, innerw, pl, C_TEXT3);
+        }
     } else if (!strcmp(st, "failed")) {
         ui_text(F_TITLE, tx, ty, "Download failed", C_RED2);
         ui_text_wrap(F_SM, tx, ty + 44, innerw, 2, app.job_err[0] ? app.job_err : app.job_msg, C_TEXT2);
@@ -3470,8 +3644,8 @@ static int scan_dir(const char* dir, egl_entry_t* out, int max) {
 }
 
 static void rescan_egl(void) {
-    g_egl_roms_n = scan_dir(EGL_ROMS, g_egl_roms, 120);
-    g_egl_upd_n = scan_dir(EGL_UPD, g_egl_upd, 120);
+    g_egl_roms_n = scan_dir(egl_roms_ui(), g_egl_roms, 120);
+    g_egl_upd_n = scan_dir(egl_upd_ui(), g_egl_upd, 120);
 }
 
 static void open_library(void) {
@@ -3518,11 +3692,10 @@ static void draw_library_confirm(void) {
     ui_round_rect_outline(ix, py + 146, iw, 88, 16, 1, 0x22FFFFFFu);
     ui_text_clip(F_MED, ix + 24, py + 146 + (88 - ui_text_h(F_MED)) / 2 - 1, iw - 48, app.lib_del_name, C_TEXT);
 
-    char sub[300];
-    const char* dir = !strcmp(app.lib_del_dir, "updates") ? "updates" : "roms";
+    char sub[500];
+    const char* dir = !strcmp(app.lib_del_dir, "updates") ? egl_upd_ui() : egl_roms_ui();
     snprintf(sub, sizeof sub,
-             "It will be removed from /data/eglantineps5/%s. EglantinePS5 will no longer see it and this cannot be undone.",
-             dir);
+             "It will be removed from %s. EglantinePS5 will no longer see it and this cannot be undone.", dir);
     ui_text_wrap(F_SM, ix, py + 252, iw, 2, sub, C_TEXT3);
 
     if (!deleting) {
@@ -3559,7 +3732,11 @@ static void draw_library(void) {
     draw_topbar();
     ui_round_rect(82, 144, 4, 30, 2, C_RED);
     ui_text(F_H1, 100, 126, "Library", C_TEXT);
-    ui_text(F_SM, 102, 188, "EglantinePS5  Β·  Games: /data/eglantineps5/roms  Β·  Updates & DLC: /data/eglantineps5/updates", C_TEXT3);
+    {
+        char sub[600];
+        snprintf(sub, sizeof sub, "EglantinePS5  ·  Games: %s  ·  Updates & DLC: %s", egl_roms_ui(), egl_upd_ui());
+        ui_text_clip(F_SM, 102, 188, 1720, sub, app.egl_usable ? C_TEXT3 : C_AMBER);
+    }
     if (app.upd_apply_sent) {
         char up[220];
         snprintf(up, sizeof up, "Auto-update  Β·  installing %s  Β·  the app will restart",
@@ -3699,6 +3876,7 @@ static void draw_library(void) {
     hints[nh++] = (hint_t){BTN_L1, BTN_R1, "Section"};
     if (n > LIB_VIS_ROWS) hints[nh++] = (hint_t){BTN_L2, BTN_R2, "Page"};
     hints[nh++] = (hint_t){BTN_CIRCLE, BTN_NONE, "Back"};
+    hints[nh++] = (hint_t){BTN_TRIANGLE, BTN_NONE, "Folder"};
     hints[nh++] = (hint_t){BTN_SQUARE, BTN_NONE, "Downloads"};
     hints[nh++] = (hint_t){BTN_OPTIONS, BTN_NONE, "Store"};
     draw_hints(hints, nh);
@@ -4213,14 +4391,13 @@ static void handle_search_input(void) {
     if (g_hits[PB_Y]) { search_append(" "); return; }
     if (g_hits[PB_A]) {
         if (r < 4) {
-            const char* k = KB_ROWS[r][c];
+            const char* k = app.path_mode ? KB_PATH_ROWS[r][c] : KB_ROWS[r][c];
             if (!strcmp(k, "DEL")) search_backspace();
             else search_append(k);
         } else {
-            const char* k = KB_BOTTOM[c];
-            if (!strcmp(k, "SPACE")) search_append(" ");
-            else if (!strcmp(k, "CLEAR")) app.search_edit[0] = 0;
-            else if (!strcmp(k, "SEARCH")) search_apply();
+            if (c == 0) search_append(" ");
+            else if (c == 1) kb_buf()[0] = 0;
+            else search_apply();
         }
     }
 }
@@ -4321,6 +4498,7 @@ static void handle_library_input(void) {
     }
     if (g_hits[PB_X]) { app.screen = SCR_DOWNLOADS; app.dl_last_poll = 0; return; }
     if (g_hits[PB_B] || g_hits[PB_START]) { app.screen = SCR_CATALOG; return; }
+    if (g_hits[PB_Y]) { path_open_overlay(); return; }
     if (g_hits[PB_L1] || g_hits[PB_R1] || g_hits[PB_LEFT] || g_hits[PB_RIGHT]) {
         app.lib_sec = (g_hits[PB_R1] || g_hits[PB_RIGHT]) ? 1 : 0;
         return;
@@ -4620,6 +4798,15 @@ int main(void) {
             int id = app.ctl_q_id[app.ctl_q_head];
             app.ctl_q_head = (app.ctl_q_head + 1) % 8;
             dispatch_job_ctl(k, id);
+        }
+
+        /* ---- queued game-files folder change ---- */
+        if (app.path_save_queued && !g_job) {
+            app.path_save_queued = 0;
+            char pth[256];
+            snprintf(pth, sizeof pth, "%s", app.path_pending);
+            app.path_pending[0] = 0;
+            request_set_egl_root(pth);
         }
 
         /* ---- queued Cross-on-download press: run it before any poll can grab
